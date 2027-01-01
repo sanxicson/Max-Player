@@ -204,12 +204,36 @@ pub fn engine_infos(reg: &EngineRegistry) -> Vec<EngineInfo> {
     ]
 }
 
+/// Convert a local Windows path into a `file:///` URI for VLC's HTTP API.
+/// VLC's `in_play` is unreliable with bare forward-slash paths, while mpv
+/// accepts both native paths and URIs.
+#[cfg(windows)]
+pub(crate) fn path_to_file_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut uri = String::with_capacity(normalized.len() + 12);
+    uri.push_str("file:///");
+    for byte in normalized.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_'
+            | b'.' | b'~' => uri.push(byte as char),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+#[cfg(not(windows))]
+pub(crate) fn path_to_file_uri(path: &str) -> String {
+    format!("file://{path}")
+}
+
 /// Convert a queue item into the input string understood by the given engine.
 pub fn engine_input(item: &QueueItem, engine: &str) -> String {
     if engine == "vlc" {
         match item.source.as_str() {
             "bluray" => item.path.replacen("bd://", "bluray://", 1),
             "screen" => "screen://".to_string(),
+            "local" if !item.path.contains("://") => path_to_file_uri(&item.path),
             _ => item.path.clone(),
         }
     } else {

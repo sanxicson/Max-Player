@@ -198,7 +198,10 @@ pub struct EngineBinary {
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let text = fs::read_to_string(path).ok()?;
-    match serde_json::from_str::<T>(&text) {
+    // PowerShell 5.1's UTF-8 encoding and some Windows editors add a BOM,
+    // which serde_json rejects at column 1.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    match serde_json::from_str::<T>(text) {
         Ok(v) => Some(v),
         Err(e) => {
             eprintln!("[max-player] failed to parse {}: {e}", path.display());

@@ -10,19 +10,61 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn PeekNamedPipe(
+        h_named_pipe: *mut core::ffi::c_void,
+        lp_buffer: *mut core::ffi::c_void,
+        n_buffer_size: u32,
+        lp_bytes_read: *mut u32,
+        lp_total_bytes_avail: *mut u32,
+        lp_bytes_left_this_message: *mut u32,
+    ) -> i32;
+}
+
+/// Returns the number of bytes currently available to read from a Windows
+/// named-pipe client without blocking.
+#[cfg(windows)]
+fn pipe_bytes_available(file: &File) -> std::io::Result<u32> {
+    let mut available = 0u32;
+    let ok = unsafe {
+        PeekNamedPipe(
+            file.as_raw_handle() as *mut core::ffi::c_void,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            &mut available,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
+#[cfg(not(windows))]
+fn pipe_bytes_available(_file: &File) -> std::io::Result<u32> {
+    Ok(0)
+}
 
 /// Properties that Max Player observes for the unified player state.
 pub const OBSERVED_PROPERTIES: &[(&str, &str)] = &[
@@ -69,10 +111,10 @@ pub struct MpvHandle {
     pub pid: u32,
     pub exe: PathBuf,
     child: Mutex<Option<Child>>,
-    writer: Mutex<Option<File>>,
+    outgoing: Mutex<Sender<String>>,
     pending: Arc<Mutex<HashMap<u64, SyncSender<Value>>>>,
     next_request_id: AtomicU64,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl MpvHandle {
@@ -194,57 +236,103 @@ impl MpvHandle {
             }
         };
 
-        let reader_file = pipe
-            .try_clone()
-            .map_err(|e| format!("could not clone mpv IPC handle: {e}"))?;
-
         let pending: Arc<Mutex<HashMap<u64, SyncSender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, event_rx) = std::sync::mpsc::channel::<Value>();
+        let (outgoing_tx, outgoing_rx) = channel::<String>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // One I/O thread owns the synchronous pipe handle. Windows serializes
+        // operations on a synchronous pipe file object, so a blocking read on a
+        // duplicated handle can block writes from another thread. PeekNamedPipe
+        // lets this single thread poll for input while also writing commands.
+        let io_pending = pending.clone();
+        let io_events = event_tx.clone();
+        let io_shutdown = shutdown.clone();
+        thread::Builder::new()
+            .name(format!("mpv-io-{}", opts.id))
+            .spawn(move || {
+                let mut file = pipe;
+                let mut incoming: Vec<u8> = Vec::with_capacity(16 * 1024);
+                let mut read_buf = [0u8; 16 * 1024];
+
+                'io: loop {
+                    if io_shutdown.load(Ordering::SeqCst) {
+                        break 'io;
+                    }
+
+                    // Prefer commands that are already queued, then block very
+                    // briefly waiting for the next one.
+                    match outgoing_rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(line) => {
+                            if file.write_all(line.as_bytes()).is_err() {
+                                break 'io;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'io,
+                    }
+                    while let Ok(line) = outgoing_rx.try_recv() {
+                        if file.write_all(line.as_bytes()).is_err() {
+                            break 'io;
+                        }
+                    }
+
+                    let available = match pipe_bytes_available(&file) {
+                        Ok(n) => n as usize,
+                        Err(_) => break 'io,
+                    };
+                    if available > 0 {
+                        let to_read = available.min(read_buf.len());
+                        match file.read(&mut read_buf[..to_read]) {
+                            Ok(0) => break 'io,
+                            Ok(n) => incoming.extend_from_slice(&read_buf[..n]),
+                            Err(_) => break 'io,
+                        }
+
+                        while let Some(newline) = incoming.iter().position(|b| *b == b'\n') {
+                            let line_bytes: Vec<u8> = incoming.drain(..=newline).collect();
+                            let line = String::from_utf8_lossy(&line_bytes[..newline]);
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let value: Value = match serde_json::from_str(line) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            if let Some(request_id) =
+                                value.get("request_id").and_then(Value::as_u64)
+                            {
+                                if let Some(tx) = io_pending.lock().remove(&request_id) {
+                                    let _ = tx.try_send(value);
+                                }
+                            } else if let Some(event_name) =
+                                value.get("event").and_then(Value::as_str)
+                            {
+                                if event_name != "property-change" {
+                                }
+                                let _ = io_events.send(value);
+                            }
+                        }
+                    }
+                }
+
+                // Pipe closure usually means the mpv process went away.
+                let _ = io_events.send(json!({ "event": "maxplayer-pipe-closed" }));
+            })
+            .map_err(|e| format!("could not start mpv I/O thread: {e}"))?;
 
         let handle = Arc::new(MpvHandle {
             id: opts.id,
             pid,
             exe: opts.exe.clone(),
             child: Mutex::new(Some(child)),
-            writer: Mutex::new(Some(pipe)),
-            pending: pending.clone(),
+            outgoing: Mutex::new(outgoing_tx),
+            pending,
             next_request_id: AtomicU64::new(1),
-            shutdown: AtomicBool::new(false),
+            shutdown,
         });
-
-        // Reader thread: routes responses to waiting commands and forwards
-        // unsolicited events to the player worker.
-        let reader_pending = pending;
-        let reader_tx = event_tx.clone();
-        thread::Builder::new()
-            .name(format!("mpv-reader-{}", opts.id))
-            .spawn(move || {
-                let reader = BufReader::new(reader_file);
-                for line in reader.lines() {
-                    let line = match line {
-                        Ok(l) => l,
-                        Err(_) => break,
-                    };
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let value: Value = match serde_json::from_str(&line) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    if let Some(request_id) = value.get("request_id").and_then(Value::as_u64) {
-                        if let Some(tx) = reader_pending.lock().remove(&request_id) {
-                            let _ = tx.try_send(value);
-                        }
-                    } else if value.get("event").is_some() {
-                        let _ = reader_tx.send(value);
-                    }
-                }
-                // EOF on the pipe means the mpv process went away.
-                let _ = reader_tx.send(json!({ "event": "maxplayer-pipe-closed" }));
-            })
-            .map_err(|e| format!("could not start mpv reader thread: {e}"))?;
 
         Ok((handle, event_rx))
     }
@@ -256,15 +344,10 @@ impl MpvHandle {
         let request_id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = sync_channel::<Value>(1);
         self.pending.lock().insert(request_id, tx);
-        let payload = json!({ "command": command, "request_id": request_id });
-        {
-            let mut guard = self.writer.lock();
-            let writer = guard.as_mut().ok_or_else(|| "mpv IPC is closed".to_string())?;
-            let line = format!("{payload}\n");
-            if let Err(e) = writer.write_all(line.as_bytes()).and_then(|_| writer.flush()) {
-                self.pending.lock().remove(&request_id);
-                return Err(format!("mpv IPC write failed: {e}"));
-            }
+        let payload = format!("{}\n", json!({ "command": command, "request_id": request_id }));
+        if let Err(e) = self.outgoing.lock().send(payload) {
+            self.pending.lock().remove(&request_id);
+            return Err(format!("mpv IPC writer is closed: {e}"));
         }
         match rx.recv_timeout(Duration::from_secs(8)) {
             Ok(value) => {
@@ -315,8 +398,8 @@ impl MpvHandle {
         if self.shutdown.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Closing the writer lets the reader finish once mpv exits.
-        self.writer.lock().take();
+        // The I/O thread observes the shutdown flag; killing mpv also causes
+        // any pending pipe read to fail and the thread to exit.
         if let Some(mut child) = self.child.lock().take() {
             let _ = child.kill();
             let _ = child.wait();

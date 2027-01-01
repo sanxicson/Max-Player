@@ -42,21 +42,13 @@ jobs:
       - name: Assemble portable build
         shell: pwsh
         run: |
+          ./scripts/make-portable.ps1
           $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $name = "Max-Player-$version-win64-portable"
-          $dir = "dist/$name"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item "src-tauri/target/release/max-player.exe" "$dir/Max-Player.exe"
-          Copy-Item "src-tauri/resources/engines" "$dir/engines" -Recurse
-          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md "$dir/"
-          New-Item -ItemType Directory -Force -Path "$dir/docs" | Out-Null
-          Copy-Item "docs/FEATURES.md" "$dir/docs/"
-          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip" -Force
           $installer = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
           Copy-Item $installer.FullName "dist/$($installer.Name)"
           Get-ChildItem dist | Format-Table Name, Length
           "VERSION=$version" >> $env:GITHUB_ENV
-          "PORTABLE=dist/$name.zip" >> $env:GITHUB_ENV
+          "PORTABLE=dist/Max-Player-$version-win64-portable.zip" >> $env:GITHUB_ENV
           "INSTALLER=dist/$($installer.Name)" >> $env:GITHUB_ENV
 
       - name: Upload build artifacts

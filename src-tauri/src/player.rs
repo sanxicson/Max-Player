@@ -537,6 +537,14 @@ fn start_mpv(
                 screenshot_dir: st.screenshot_dir(),
             })?;
             *st.mpv.lock() = Some(h.clone());
+            // Mark this engine active before its worker starts. mpv begins
+            // emitting property events as soon as observations are registered;
+            // if the worker sees active_mpv_id == None it exits permanently.
+            {
+                let mut rt = st.runtime.lock();
+                rt.active_mpv_id = Some(h.id);
+                rt.active_vlc_id = None;
+            }
             spawn_mpv_worker(app.clone(), h.clone(), rx);
             for (idx, (prop, _)) in OBSERVED_PROPERTIES.iter().enumerate() {
                 h.observe_property(idx as u64 + 1, prop);
@@ -647,6 +655,11 @@ fn start_vlc(
                 log_dir: st.logs_dir(),
             })?;
             *st.vlc.lock() = Some(h.clone());
+            {
+                let mut rt = st.runtime.lock();
+                rt.active_mpv_id = None;
+                rt.active_vlc_id = Some(h.id);
+            }
             spawn_vlc_worker(app.clone(), h.clone());
             h
         }
@@ -992,7 +1005,7 @@ fn handle_mpv_property(app: &AppHandle, engine: &Arc<MpvHandle>, event: &Value) 
                 if let Some(w) = data.get("dw").and_then(Value::as_u64).or_else(|| data.get("w").and_then(Value::as_u64)) {
                     if let Some(h) = data.get("dh").and_then(Value::as_u64).or_else(|| data.get("h").and_then(Value::as_u64)) {
                         if w > 0 && h > 0 {
-                            rt.state.resolution = Some(format!("{w} × {h}"));
+                            rt.state.resolution = Some(format!("{w} Ã— {h}"));
                         }
                     }
                 }
@@ -1884,7 +1897,8 @@ pub fn add_subtitle(app: &AppHandle, path: &str) -> Result<PlayerState, String> 
         mpv.command(json!(["sub-add", path, "select"]))?;
     } else if engine == "vlc" {
         let vlc = active_vlc(app).ok_or_else(|| "VLC is not running".to_string())?;
-        vlc.command("addsubtitle", &[("val", path)])?;
+        let subtitle_uri = crate::engines::path_to_file_uri(path);
+        vlc.command("addsubtitle", &[("val", &subtitle_uri)])?;
     }
     emit(app);
     Ok(snapshot(app))
