@@ -1,0 +1,88 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Max Player",
+  "version": "0.1.0",
+  "identifier": "com.sanxicson.maxplayer",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Max Player",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 940,
+        "minHeight": 620,
+        "center": true,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": true,
+        "dragDropEnabled": true,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/**", "$DATA/**", "$CONFIG/**", "$PICTURE/**", "$VIDEO/**", "$AUDIO/**", "$HOME/**"]
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "sanxicson",
+    "copyright": "Copyright (c) 2027 sanxicson and contributors",
+    "category": "Video",
+    "shortDescription": "Screenbox-inspired media player with mpv + VLC engines",
+    "longDescription": "Max Player is a Rust and Tauri based Windows media player with a modern Fluent-inspired interface. It embeds mpv as its primary playback engine and automatically falls back to VLC when mpv cannot start or cannot play the current media.",
+    "resources": {
+      "resources/engines/mpv": "engines/mpv",
+      "resources/engines/vlc": "engines/vlc"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    },
+    "fileAssociations": [
+      {
+        "ext": ["mkv", "mp4", "m4v", "mov", "avi", "wmv", "webm", "flv", "mpg", "mpeg", "m2ts", "ts", "3gp", "ogv", "vob"],
+        "name": "MaxPlayer.Video",
+        "description": "Video file",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "ape", "mka"],
+        "name": "MaxPlayer.Audio",
+        "description": "Audio file",
+        "role": "Viewer"
+      },
+      {
+        "ext": ["m3u", "m3u8"],
+        "name": "MaxPlayer.Playlist",
+        "description": "Playlist",
+        "role": "Viewer"
+      }
+    ]
+  }
+}

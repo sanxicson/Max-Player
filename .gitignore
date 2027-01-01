@@ -1,0 +1,24 @@
+# Build output
+/target/
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+
+# Bundled third-party engines (downloaded by scripts/fetch-engines.ps1, never committed)
+/src-tauri/resources/engines/mpv/*
+!/src-tauri/resources/engines/mpv/.gitkeep
+/src-tauri/resources/engines/vlc/*
+!/src-tauri/resources/engines/vlc/.gitkeep
+
+# Local test assets and scratch files
+/testdata/
+*.log
+vlc-help.txt
+vlc-ver-*.txt
+
+# OS / editor noise
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
+*.swp
