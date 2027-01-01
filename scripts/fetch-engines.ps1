@@ -33,7 +33,14 @@ $MpvAsset = 'mpv-x86_64-20261210-git-afd386480c.7z'
 $MpvUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$MpvTag/$MpvAsset"
 
 $VlcVersion = '3.0.24'
-$VlcUrl = "https://get.videolan.org/vlc/$VlcVersion/win64/vlc-$VlcVersion-win64.zip"
+# download.videolan.org is the canonical release host. get.videolan.org is a
+# mirror redirector and has occasionally returned an error page in CI, so keep
+# it as a fallback after checksum verification.
+$VlcUrls = @(
+    "https://download.videolan.org/pub/videolan/vlc/$VlcVersion/win64/vlc-$VlcVersion-win64.zip",
+    "https://get.videolan.org/vlc/$VlcVersion/win64/vlc-$VlcVersion-win64.zip",
+    "https://ftp.fau.de/videolan/vlc/$VlcVersion/win64/vlc-$VlcVersion-win64.zip"
+)
 $VlcSha256 = 'fcf30850371ad10c9373cc4f0f4501e7dee49e3e9ae9f20c72fb2661a1ca6323' # official vlc-3.0.24-win64.zip
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -104,14 +111,41 @@ $vlcExe = Join-Path $VlcDir 'vlc.exe'
 if ($Force -or -not (Test-Path -LiteralPath $vlcExe)) {
     Write-Host 'Fetching VLC ...'
     $archive = Join-Path $CacheDir "vlc-$VlcVersion-win64.zip"
-    Get-Download -Url $VlcUrl -Destination $archive
+    $expectedHash = $VlcSha256.ToLowerInvariant()
+    $archiveValid = $false
 
-    if ($VlcSha256 -notmatch '^[0-9a-f]{64}$') {
-        Write-Warning 'VLC SHA-256 pin is missing; skipping checksum verification.'
-    } else {
-        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
-        if ($hash -ne $VlcSha256.ToLowerInvariant()) {
-            throw "VLC archive checksum mismatch. Expected $VlcSha256 but got $hash."
+    if ((Test-Path -LiteralPath $archive) -and $VlcSha256 -match '^[0-9a-f]{64}$') {
+        $existingHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+        $archiveValid = ($existingHash -eq $expectedHash)
+        if (-not $archiveValid) { Remove-Item -Force -LiteralPath $archive }
+    }
+
+    if (-not $archiveValid) {
+        $lastError = $null
+        foreach ($url in $VlcUrls) {
+            try {
+                Write-Host "  downloading $url"
+                if (Test-Path -LiteralPath $archive) { Remove-Item -Force -LiteralPath $archive }
+                Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+                if ($VlcSha256 -notmatch '^[0-9a-f]{64}$') {
+                    Write-Warning 'VLC SHA-256 pin is missing; skipping checksum verification.'
+                    $archiveValid = $true
+                    break
+                }
+                $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+                if ($hash -eq $expectedHash) {
+                    $archiveValid = $true
+                    break
+                }
+                Write-Warning "Checksum mismatch from $url (got $hash); trying next mirror."
+                Remove-Item -Force -LiteralPath $archive -ErrorAction SilentlyContinue
+            } catch {
+                $lastError = $_
+                Write-Warning "Download failed from $url : $($_.Exception.Message)"
+            }
+        }
+        if (-not $archiveValid) {
+            throw "Could not download a verified VLC $VlcVersion archive. Last error: $lastError"
         }
     }
 
